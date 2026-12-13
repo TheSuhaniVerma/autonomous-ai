@@ -22,6 +22,11 @@ class ReviewRequest(BaseModel):
     decision: Literal["approved", "changes_requested"]
     comments: str = Field(default="", max_length=2000)
 
+class ConflictResolutionRequest(BaseModel):
+    selected_requirement: Literal["existing", "new"]
+    reviewer: str = Field(min_length=2, max_length=100)
+    reason: str = Field(min_length=5, max_length=1000)
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(bind=engine)
@@ -369,6 +374,82 @@ def continue_conversation(
         )
 
 
+@app.post("/issues/{issue_id}/reclassify")
+def reclassify_issue(
+    issue_id: int,
+    request: Request,
+    db: Session = Depends(get_db)
+):
+    """Reassess an issue using its complete conversation."""
+
+    issue = db.query(Issue).filter(
+        Issue.id == issue_id
+    ).first()
+
+    if issue is None:
+        raise HTTPException(status_code=404, detail="Issue not found")
+
+    config = get_thread_config(issue_id)
+    graph = request.app.state.agent_graph
+    previous_state = graph.get_state(config).values
+
+    if not previous_state:
+        raise HTTPException(
+            status_code=409,
+            detail="No saved conversation exists."
+        )
+
+    from backend.services.classification import classify_request
+
+    history = previous_state.get("conversation_history", [])
+
+    complete_context = "\n".join(
+        f"{item.get('role', 'user')}: {item.get('content', '')}"
+        for item in history
+    )
+
+    complete_context += (
+        f"\nOriginal request: {issue.description}"
+        f"\nPrevious classification: {issue.category}"
+    )
+
+    result = classify_request(complete_context)
+    old_category = issue.category
+
+    issue.category = result.category
+
+    graph.update_state(
+        config,
+        {
+            "category": result.category,
+            "subcategory": result.subcategory,
+            "classification_reasoning": result.reasoning,
+            "classification_confidence": result.confidence,
+        }
+    )
+
+    db.add(AuditLog(
+        issue_id=issue_id,
+        action="classification_reassessed",
+        details=(
+            f"Previous: {old_category}; "
+            f"New: {result.category}; "
+            f"Reason: {result.reasoning}"
+        )
+    ))
+
+    db.commit()
+
+    return {
+        "issue_id": issue_id,
+        "previous_category": old_category,
+        "new_category": result.category,
+        "reasoning": result.reasoning,
+        "confidence": result.confidence,
+        "reassessment_recorded": True
+    }
+
+
 # ============================================================
 # RETRIEVE GENERATED PRD
 # ============================================================
@@ -626,4 +707,314 @@ def investigate_bug(
     return {
         "issue_id": issue_id,
         **result
+    }
+
+
+# ============================================================
+# HISTORICAL KNOWLEDGE RETRIEVAL
+# ============================================================
+
+@app.get("/knowledge/search")
+def search_historical_knowledge(
+    q: str = Query(min_length=3, max_length=300),
+    db: Session = Depends(get_db)
+):
+    """
+    Search historical issues and retrieve their audit history.
+    Useful for identifying recurring or potentially duplicate issues.
+    """
+
+    terms = list(dict.fromkeys(
+        word.lower()
+        for word in q.split()
+        if len(word) >= 3
+    ))
+
+    if not terms:
+        raise HTTPException(
+            status_code=400,
+            detail="Enter at least one meaningful search term."
+        )
+
+    issues = db.query(Issue).order_by(
+        Issue.created_at.desc()
+    ).all()
+
+    matches = []
+
+    for issue in issues:
+        searchable_text = (
+            f"{issue.title} {issue.description}"
+        ).lower()
+
+        matched_terms = [
+            term for term in terms
+            if term in searchable_text
+        ]
+
+        if not matched_terms:
+            continue
+
+        score = len(matched_terms) / len(terms)
+
+        logs = db.query(AuditLog).filter(
+            AuditLog.issue_id == issue.id
+        ).order_by(AuditLog.created_at.asc()).all()
+
+        matches.append({
+            "issue_id": issue.id,
+            "title": issue.title,
+            "description": issue.description,
+            "category": issue.category,
+            "status": issue.status,
+            "matched_terms": matched_terms,
+            "similarity_score": round(score, 2),
+            "audit_history": [
+                {
+                    "action": log.action,
+                    "details": log.details
+                }
+                for log in logs
+            ]
+        })
+
+    matches.sort(
+        key=lambda item: (
+            item["similarity_score"],
+            item["issue_id"]
+        ),
+        reverse=True
+    )
+
+    return {
+        "query": q,
+        "total_matches": len(matches),
+        "historical_issues": matches[:5],
+        "note": (
+            "Keyword-based retrieval only. Similarity scores "
+            "are not semantic similarity or proof of duplication. "
+            "Verify historical evidence before reusing a resolution."
+        )
+    }
+
+
+# ============================================================
+# ISSUE OWNERSHIP AND LIFECYCLE
+# ============================================================
+
+class LifecycleNote(BaseModel):
+    reason: str = Field(min_length=5, max_length=1000)
+
+
+@app.post("/issues/{issue_id}/resolve")
+def resolve_issue(
+    issue_id: int,
+    note: LifecycleNote,
+    db: Session = Depends(get_db)
+):
+    """Mark an issue resolved and record the decision."""
+
+    issue = db.query(Issue).filter(
+        Issue.id == issue_id
+    ).first()
+
+    if issue is None:
+        raise HTTPException(status_code=404, detail="Issue not found")
+
+    if issue.status == "resolved":
+        raise HTTPException(
+            status_code=409,
+            detail="Issue is already resolved."
+        )
+
+    previous_status = issue.status
+    issue.status = "resolved"
+
+    db.add(AuditLog(
+        issue_id=issue_id,
+        action="issue_resolved",
+        details=(
+            f"Previous status: {previous_status}; "
+            f"Resolution: {note.reason}"
+        )
+    ))
+
+    db.commit()
+
+    return {
+        "issue_id": issue_id,
+        "previous_status": previous_status,
+        "status": issue.status,
+        "resolution": note.reason
+    }
+
+
+@app.post("/issues/{issue_id}/reopen")
+def reopen_issue(
+    issue_id: int,
+    note: LifecycleNote,
+    db: Session = Depends(get_db)
+):
+    """Reopen an issue when its resolution is unsuccessful."""
+
+    issue = db.query(Issue).filter(
+        Issue.id == issue_id
+    ).first()
+
+    if issue is None:
+        raise HTTPException(status_code=404, detail="Issue not found")
+
+    if issue.status != "resolved":
+        raise HTTPException(
+            status_code=409,
+            detail="Only resolved issues can be reopened."
+        )
+
+    issue.status = "reopened"
+
+    db.add(AuditLog(
+        issue_id=issue_id,
+        action="issue_reopened",
+        details=f"Reason for reopening: {note.reason}"
+    ))
+
+    db.commit()
+
+    return {
+        "issue_id": issue_id,
+        "status": issue.status,
+        "reason": note.reason,
+        "message": "Issue reopened for further investigation."
+    }
+
+
+
+@app.post("/issues/{issue_id}/resolve-conflict")
+def resolve_conflict(
+    issue_id: int,
+    resolution: ConflictResolutionRequest,
+    request: Request,
+    db: Session = Depends(get_db)
+):
+    """Resolve a stakeholder conflict through a human decision."""
+
+    issue = db.query(Issue).filter(
+        Issue.id == issue_id
+    ).first()
+
+    if issue is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Issue not found"
+        )
+
+    graph = request.app.state.agent_graph
+    config = get_thread_config(issue_id)
+
+    state = graph.get_state(config).values
+
+    if not state:
+        raise HTTPException(
+            status_code=409,
+            detail="No saved agent conversation exists."
+        )
+
+    collected = dict(state.get("collected_information", {}))
+    conflicts = list(collected.get("_conflicts", []))
+
+    unresolved = next(
+        (
+            conflict for conflict in conflicts
+            if conflict.get("status") == "unresolved"
+        ),
+        None
+    )
+
+    if unresolved is None:
+        raise HTTPException(
+            status_code=409,
+            detail="No unresolved stakeholder conflict found."
+        )
+
+    if resolution.selected_requirement == "existing":
+        selected_value = unresolved["existing_value"]
+    else:
+        selected_value = unresolved["new_value"]
+
+    # Update the accepted requirement.
+    collected[unresolved["field"]] = selected_value
+
+    # Mark the conflict as resolved.
+    unresolved["status"] = "resolved"
+    unresolved["selected_requirement"] = resolution.selected_requirement
+    unresolved["selected_value"] = selected_value
+    unresolved["reviewer"] = resolution.reviewer
+    unresolved["reason"] = resolution.reason
+
+    collected["_conflicts"] = conflicts
+
+    # Remove conflict-specific missing information.
+    missing = [
+        item for item in state.get("missing_information", [])
+        if item != "stakeholder_conflict_resolution"
+    ]
+
+    remaining_conflicts = [
+        item for item in conflicts
+        if item.get("status") == "unresolved"
+    ]
+
+    if remaining_conflicts:
+        workflow_status = "waiting_for_user"
+    elif missing:
+        workflow_status = "waiting_for_user"
+    elif issue.category == "bug":
+        workflow_status = "ready_for_investigation"
+    elif issue.category in ("new_feature", "enhancement"):
+        workflow_status = "ready_for_product_definition"
+    else:
+        workflow_status = "ready_for_review"
+
+    # Persist the decision in LangGraph checkpoint state.
+    graph.update_state(
+        config,
+        {
+            "collected_information": collected,
+            "missing_information": missing,
+            "workflow_status": workflow_status,
+            "is_complete": len(missing) == 0,
+            "follow_up_questions": []
+        }
+    )
+
+    issue.status = workflow_status
+
+    db.add(AuditLog(
+        issue_id=issue_id,
+        action="stakeholder_conflict_resolved",
+        details=(
+            f"Reviewer: {resolution.reviewer}; "
+            f"Selected: {selected_value}; "
+            f"Reason: {resolution.reason}"
+        )
+    ))
+
+    db.add(Message(
+        issue_id=issue_id,
+        role="assistant",
+        content=(
+            f"Stakeholder conflict resolved. "
+            f"Accepted requirement: {selected_value}"
+        )
+    ))
+
+    db.commit()
+
+    return {
+        "issue_id": issue_id,
+        "conflict_status": "resolved",
+        "selected_requirement": selected_value,
+        "reviewer": resolution.reviewer,
+        "reason": resolution.reason,
+        "workflow_status": workflow_status
     }

@@ -281,7 +281,9 @@ Return a structured assessment.
     )
 
     # Remove invalid placeholder values.
-    # Accept extracted facts only when grounded in user messages.
+    
+    # Remove invalid placeholder values and accept only
+    # information grounded in user-provided messages.
     invalid_values = {
         "unknown",
         "not provided",
@@ -312,20 +314,140 @@ Return a structured assessment.
         if cleaned_value.lower() in invalid_values:
             continue
 
-        # Do not accept invented facts as confirmed requirements.
         if cleaned_value.lower() in user_text:
             valid_new_information[key] = cleaned_value
 
+    # Preserve the existing conflict register.
+    
+    # Preserve the existing conflict register.
+    conflicts = list(collected.get("_conflicts", []))
+
     updated_information = {
-        **collected,
-        **valid_new_information
+        key: value
+        for key, value in collected.items()
+        if key != "_conflicts"
     }
 
-    # Preserve old information and merge new facts.
-    updated_information = {
-        **collected,
-        **valid_new_information
-    }
+    # --------------------------------------------------------
+    # DETECT CONFLICTING COLLECTION DASHBOARD RULES
+    # --------------------------------------------------------
+
+    user_messages = [original_request]
+
+    user_messages.extend(
+        message.get("content", "")
+        for message in history
+        if message.get("role") == "user"
+    )
+
+    if user_input:
+        user_messages.append(user_input)
+
+    collection_rules = []
+
+    for message in user_messages:
+        text = message.lower()
+
+        if (
+            "completed" in text
+            and (
+                "only" in text
+                or "completed orders" in text
+            )
+            and (
+                "collection" in text
+                or "orders" in text
+            )
+        ):
+            collection_rules.append(
+                "Only completed orders should be included."
+            )
+
+        if (
+            ("refunded" in text)
+            and ("cancelled" in text or "canceled" in text)
+            and any(
+                word in text
+                for word in ["include", "included", "including", "count"]
+            )
+        ):
+            collection_rules.append(
+                "Refunded and cancelled orders should also be included."
+            )
+
+    collection_rules = list(dict.fromkeys(collection_rules))
+
+    if len(collection_rules) > 1:
+        conflict = {
+            "field": "collection_inclusion_rule",
+            "existing_value": collection_rules[0],
+            "new_value": collection_rules[1],
+            "status": "unresolved"
+        }
+
+        if not any(
+            item.get("field") == conflict["field"]
+            and item.get("status") == "unresolved"
+            for item in conflicts
+        ):
+            conflicts.append(conflict)
+
+    elif len(collection_rules) == 1:
+        updated_information["collection_inclusion_rule"] = (
+            collection_rules[0]
+        )
+
+    # --------------------------------------------------------
+    # MERGE OTHER LLM-EXTRACTED INFORMATION
+    # --------------------------------------------------------
+
+    for key, new_value in valid_new_information.items():
+        old_value = updated_information.get(key)
+
+        if old_value and old_value.strip().lower() != new_value.lower():
+            conflict_exists = any(
+                item.get("field") == key
+                and item.get("existing_value") == old_value
+                and item.get("new_value") == new_value
+                for item in conflicts
+            )
+
+            if not conflict_exists:
+                conflicts.append({
+                    "field": key,
+                    "existing_value": old_value,
+                    "new_value": new_value,
+                    "status": "unresolved"
+                })
+        else:
+            updated_information[key] = new_value
+
+    updated_information["_conflicts"] = conflicts
+
+
+    for key, new_value in valid_new_information.items():
+        old_value = updated_information.get(key)
+
+        if old_value and old_value.strip().lower() != new_value.lower():
+            conflict_exists = any(
+                item.get("field") == key
+                and item.get("existing_value") == old_value
+                and item.get("new_value") == new_value
+                for item in conflicts
+            )
+
+            if not conflict_exists:
+                conflicts.append({
+                    "field": key,
+                    "existing_value": old_value,
+                    "new_value": new_value,
+                    "status": "unresolved"
+                })
+        else:
+            updated_information[key] = new_value
+
+    updated_information["_conflicts"] = conflicts
+
 
     blocking_information = list(
         dict.fromkeys(assessment.blocking_information)
@@ -426,12 +548,39 @@ Return a structured assessment.
             and len(blocking_information) == 0
         )
 
+        # --------------------------------------------------------
+    # STAKEHOLDER CONFLICT CHECK
+    # --------------------------------------------------------
+
+    unresolved_conflicts = [
+        conflict for conflict in conflicts
+        if conflict.get("status") == "unresolved"
+    ]
+
+    if unresolved_conflicts:
+        is_complete = False
+        status = "waiting_for_user"
+
+        blocking_information.append("stakeholder_conflict_resolution")
+
+        conflict_questions = [
+            (
+                f"Conflicting requirements for '{item['field']}': "
+                f"'{item['existing_value']}' versus "
+                f"'{item['new_value']}'. "
+                "Which requirement should be authoritative?"
+            )
+            for item in unresolved_conflicts
+        ]
     # --------------------------------------------------------
     # FOLLOW-UP QUESTIONS
     # --------------------------------------------------------
 
     if is_complete:
         follow_up_questions = []
+
+    elif unresolved_conflicts:
+        follow_up_questions = conflict_questions
 
     elif category in ("new_feature", "enhancement"):
         follow_up_questions = [
