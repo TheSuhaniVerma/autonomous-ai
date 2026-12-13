@@ -14,7 +14,7 @@ class AgentState(TypedDict, total=False):
 
     # Product Requirements Document
     prd: dict[str, Any]
-
+    prd_versions: list[dict[str, Any]]
     # User requests
     original_request: str
     user_input: str

@@ -351,6 +351,18 @@ def continue_conversation(
                 current_prd
             )
 
+        elif current_prd and current_prd != previous_prd:
+            versions = result.get("prd_versions", [])
+
+            db.add(AuditLog(
+                issue_id=issue_id,
+                action="prd_updated",
+                details=(
+                    f"PRD updated. "
+                    f"Version: {len(versions)}"
+                )
+            ))
+
         db.add(AuditLog(
             issue_id=issue_id,
             action="conversation_updated",
@@ -1017,4 +1029,27 @@ def resolve_conflict(
         "reviewer": resolution.reviewer,
         "reason": resolution.reason,
         "workflow_status": workflow_status
+    }
+
+
+@app.get("/issues/{issue_id}/prd-versions")
+def get_prd_versions(
+    issue_id: int,
+    request: Request,
+    db: Session = Depends(get_db)
+):
+    issue = db.query(Issue).filter(
+        Issue.id == issue_id
+    ).first()
+
+    if issue is None:
+        raise HTTPException(status_code=404, detail="Issue not found")
+
+    config = get_thread_config(issue_id)
+
+    state = request.app.state.agent_graph.get_state(config).values
+
+    return {
+        "issue_id": issue_id,
+        "versions": state.get("prd_versions", [])
     }

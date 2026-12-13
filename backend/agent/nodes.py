@@ -654,13 +654,17 @@ Return a structured assessment.
 # NODE 3: PRODUCT REQUIREMENTS DOCUMENT GENERATION
 # ============================================================
 
+
 def product_definition_node(state: AgentState) -> dict:
     """
-    Generate a first-draft PRD from actual conversation context.
+    Generate or update a PRD while preserving previous versions.
     """
 
     history = state.get("conversation_history", [])
     collected = state.get("collected_information", {})
+
+    previous_prd = state.get("prd")
+    prd_versions = list(state.get("prd_versions", []))
 
     conversation = "\n".join(
         f"{message.get('role', 'user')}: "
@@ -669,11 +673,10 @@ def product_definition_node(state: AgentState) -> dict:
     )
 
     prompt = f"""
+You are a senior product manager preparing a structured PRD.
 
-You are a senior product manager preparing a first-draft PRD.
-
-Use ONLY facts explicitly supported by the conversation and
-collected requirements.
+Use ONLY facts explicitly supported by the conversation
+and collected requirements.
 
 ORIGINAL REQUEST:
 {state.get("original_request", "")}
@@ -684,37 +687,30 @@ COMPLETE CONVERSATION:
 COLLECTED INFORMATION:
 {json.dumps(collected, ensure_ascii=False, indent=2)}
 
-STRICT ACCURACY RULES:
+PREVIOUS PRD:
+{json.dumps(previous_prd, ensure_ascii=False, indent=2) if previous_prd else "No previous PRD exists."}
 
-1. Never invent numerical targets, performance guarantees,
-   budgets, timelines, technologies or integrations.
+PRD UPDATE RULES:
 
-2. Preserve user-provided metrics exactly.
+1. If no previous PRD exists, create the first draft.
+2. If a previous PRD exists, update it rather than starting over.
+3. Preserve previous decisions and requirements unless the
+   user explicitly changes them or a conflict is resolved.
+4. Incorporate newly confirmed information.
+5. Do not silently discard previously collected requirements.
+6. Do not treat unresolved conflicts as confirmed decisions.
+7. Never invent numerical targets, budgets, timelines,
+   technologies or integrations.
+8. Preserve user-provided metrics exactly.
+9. Functional requirements must be grounded in user needs.
+10. Non-functional requirements must contain only explicitly
+    provided constraints.
+11. Put unconfirmed suggestions under assumptions.
+12. Put missing decisions under open_questions.
+13. Do not invent measurable acceptance criteria.
+14. Produce a draft, not an approved document.
 
-3. Do not invent uptime targets, throughput requirements,
-   compliance certifications or training-data policies.
-
-4. Functional requirements must be grounded in stated user needs.
-
-5. Non-functional requirements must only contain explicitly
-   provided constraints. Otherwise return an empty list.
-
-6. Put unconfirmed suggestions under assumptions, clearly
-   identifying them as proposals requiring validation.
-
-7. Put missing technical, privacy, security and compatibility
-   decisions under open_questions.
-
-8. Never describe an assumption as a confirmed requirement.
-
-9. Include human approval before customer-facing AI responses
-   as a mandatory constraint because the user explicitly requested it.
-
-10. Write measurable acceptance criteria only when supported
-    by the supplied requirements. Do not invent thresholds.
-
-Produce a useful first-draft PRD, not an approved document.
-
+Return the complete updated PRD.
 """
 
     response = ollama.chat(
@@ -725,7 +721,7 @@ Produce a useful first-draft PRD, not an approved document.
                 "content": (
                     "You are a senior product manager. "
                     "Create accurate, structured requirements. "
-                    "Never invent facts."
+                    "Preserve confirmed decisions and never invent facts."
                 )
             },
             {
@@ -739,9 +735,27 @@ Produce a useful first-draft PRD, not an approved document.
 
     prd = ProductRequirements.model_validate_json(
         response.message.content
-    )
+    ).model_dump()
+
+    # Create a version only when the PRD actually changes.
+    if not prd_versions and previous_prd:
+        prd_versions.append({
+            "version": 1,
+            "prd": previous_prd,
+            "type": "initial"
+        })
+
+    if not previous_prd or prd != previous_prd:
+        version_number = len(prd_versions) + 1
+
+        prd_versions.append({
+            "version": version_number,
+            "prd": prd,
+            "type": "initial" if not previous_prd else "updated"
+        })
 
     return {
-        "prd": prd.model_dump(),
+        "prd": prd,
+        "prd_versions": prd_versions,
         "workflow_status": "ready_for_review"
     }
