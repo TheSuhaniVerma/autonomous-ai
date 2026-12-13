@@ -4,8 +4,10 @@ uvicorn[standard]
 streamlit
 sqlalchemy
 pydantic
-openai
 python-dotenv
 requests
 pytest
 httpx
+ollama
+langgraph
+langgraph-checkpoint-sqlite

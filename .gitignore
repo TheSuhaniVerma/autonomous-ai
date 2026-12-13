@@ -241,4 +241,5 @@ data/*.db
 .DS_Store
 
 # VS Code workspace
-.vscode/
+.vscode/venv311/
+venv311/
