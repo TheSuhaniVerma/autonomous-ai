@@ -1,19 +1,6 @@
 
-"""
-Controlled bug investigation sandbox.
-
-The investigator inspects seeded logs, API output and database
-records, proposes a correction, and verifies it with tests.
-
-It never modifies production data or source code.
-"""
-
 from typing import Any
 
-
-# ------------------------------------------------------------
-# SEEDED SANDBOX EVIDENCE
-# ------------------------------------------------------------
 
 SANDBOX_DATABASE = [
     {"order_id": 101, "amount": 500, "status": "completed"},
@@ -36,13 +23,7 @@ SANDBOX_API_RESPONSE = {
 }
 
 
-# ------------------------------------------------------------
-# CORRECTED BUSINESS LOGIC
-# ------------------------------------------------------------
-
 def calculate_collection(records: list[dict[str, Any]]) -> int:
-    """Calculate collection from completed orders only."""
-
     return sum(
         record["amount"]
         for record in records
@@ -50,67 +31,61 @@ def calculate_collection(records: list[dict[str, Any]]) -> int:
     )
 
 
-# ------------------------------------------------------------
-# INVESTIGATION
-# ------------------------------------------------------------
-
-def investigate_collection_dashboard() -> dict[str, Any]:
+def investigate_collection_dashboard(
+    simulate_failure: bool = False
+) -> dict[str, Any]:
 
     expected_total = calculate_collection(SANDBOX_DATABASE)
-
     actual_total = SANDBOX_API_RESPONSE["total_collection"]
 
-    evidence = {
-        "logs": SANDBOX_LOGS,
-        "api_response": SANDBOX_API_RESPONSE,
-        "database_records": SANDBOX_DATABASE,
-    }
+    # Simulate an incorrect implementation when requested.
+    if simulate_failure:
 
-    # Verify the suspected root cause.
-    incorrect_records = [
-        record
-        for record in SANDBOX_DATABASE
-        if record["status"] != "completed"
+        def candidate_fix(records):
+            # Deliberately incorrect: refunded orders are included.
+            return sum(
+                record["amount"]
+                for record in records
+                if record["status"] in ["completed", "refunded"]
+            )
+
+    else:
+        candidate_fix = calculate_collection
+
+    candidate_total = candidate_fix(SANDBOX_DATABASE)
+
+    tests = [
+        {
+            "name": "Completed orders are included",
+            "passed": candidate_fix([
+                {"amount": 500, "status": "completed"}
+            ]) == 500,
+            "expected": 500,
+            "actual": candidate_fix([
+                {"amount": 500, "status": "completed"}
+            ]),
+        },
+        {
+            "name": "Refunded orders are excluded",
+            "passed": candidate_fix([
+                {"amount": 200, "status": "refunded"}
+            ]) == 0,
+            "expected": 0,
+            "actual": candidate_fix([
+                {"amount": 200, "status": "refunded"}
+            ]),
+        },
+        {
+            "name": "Cancelled orders are excluded",
+            "passed": candidate_fix([
+                {"amount": 190, "status": "cancelled"}
+            ]) == 0,
+            "expected": 0,
+            "actual": candidate_fix([
+                {"amount": 190, "status": "cancelled"}
+            ]),
+        },
     ]
-
-    root_cause = (
-        "The collection aggregation includes refunded and "
-        "cancelled orders instead of counting completed orders only."
-    )
-
-    # Run verification tests against the corrected logic.
-    tests = []
-
-    corrected_total = calculate_collection(SANDBOX_DATABASE)
-
-    tests.append({
-        "name": "Completed orders are included",
-        "passed": corrected_total == 1240,
-        "expected": 1240,
-        "actual": corrected_total,
-    })
-
-    tests.append({
-        "name": "Refunded orders are excluded",
-        "passed": calculate_collection([
-            {"amount": 200, "status": "refunded"}
-        ]) == 0,
-        "expected": 0,
-        "actual": calculate_collection([
-            {"amount": 200, "status": "refunded"}
-        ]),
-    })
-
-    tests.append({
-        "name": "Cancelled orders are excluded",
-        "passed": calculate_collection([
-            {"amount": 190, "status": "cancelled"}
-        ]) == 0,
-        "expected": 0,
-        "actual": calculate_collection([
-            {"amount": 190, "status": "cancelled"}
-        ]),
-    })
 
     tests_passed = all(test["passed"] for test in tests)
 
@@ -123,15 +98,31 @@ def investigate_collection_dashboard() -> dict[str, Any]:
         "actual_total": actual_total,
         "expected_total": expected_total,
         "difference": actual_total - expected_total,
-        "root_cause": root_cause,
-        "evidence": evidence,
-        "affected_records": incorrect_records,
+        "root_cause": (
+            "The collection aggregation includes refunded and "
+            "cancelled orders instead of counting completed orders only."
+        ),
+        "evidence": {
+            "logs": SANDBOX_LOGS,
+            "api_response": SANDBOX_API_RESPONSE,
+            "database_records": SANDBOX_DATABASE,
+        },
         "proposed_fix": (
             "Filter the collection aggregation to include only "
             "orders whose status is 'completed'."
         ),
+        "candidate_fix_total": candidate_total,
         "tests": tests,
         "tests_passed": tests_passed,
+        "failure_simulated": simulate_failure,
+        "implementation_allowed": False,
         "production_modified": False,
         "requires_human_approval": True,
+        "recommendation": (
+            "Do not approve this candidate fix. "
+            "Correct the implementation and rerun the tests."
+            if not tests_passed
+            else "Candidate fix passed sandbox verification. "
+                 "Human approval is still required."
+        ),
     }

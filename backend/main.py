@@ -2,7 +2,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Depends, HTTPException, Request
+from fastapi import FastAPI, Depends, HTTPException, Request, Query
 from sqlalchemy.orm import Session
 
 from backend.database import Base, engine, get_db
@@ -571,13 +571,14 @@ def get_issue_audit(
 # AUTONOMOUS BUG INVESTIGATION
 # ============================================================
 
+
 @app.post("/issues/{issue_id}/investigate")
 def investigate_bug(
     issue_id: int,
+    request: Request,
+    simulate_failure: bool = Query(default=False),
     db: Session = Depends(get_db)
 ):
-    """Investigate a bug using the controlled sandbox."""
-
     issue = db.query(Issue).filter(
         Issue.id == issue_id
     ).first()
@@ -597,20 +598,26 @@ def investigate_bug(
     if issue.status != "ready_for_investigation":
         raise HTTPException(
             status_code=409,
-            detail=(
-                "The issue must complete requirement gathering "
-                "before investigation."
-            )
+            detail="Issue is not ready for investigation."
         )
 
-    result = investigate_collection_dashboard()
+    result = investigate_collection_dashboard(
+        simulate_failure=simulate_failure
+    )
+
+    action = (
+        "bug_investigation_tests_failed"
+        if not result["tests_passed"]
+        else "bug_investigation_completed"
+    )
 
     db.add(AuditLog(
         issue_id=issue_id,
-        action="bug_investigation_completed",
+        action=action,
         details=(
-            f"Root cause: {result['root_cause']} "
-            f"Tests passed: {result['tests_passed']}"
+            f"Investigation status: {result['investigation_status']}; "
+            f"tests passed: {result['tests_passed']}; "
+            f"failure simulation: {simulate_failure}"
         )
     ))
 

@@ -93,90 +93,24 @@ def check_feature_readiness(
     state: AgentState,
     information: dict[str, str]
 ) -> tuple[bool, list[str]]:
-    """
-    Determine whether a feature has enough information
-    for a first-draft PRD.
+    """Check only explicitly collected requirement fields."""
 
-    Open questions such as privacy and compatibility do not
-    prevent generation of a preliminary PRD.
-    """
-
-    text = get_conversation_text(state).lower()
-
-    information_text = " ".join(
-        str(value) for value in information.values()
-    ).lower()
-
-    combined_text = text + " " + information_text
+    required_fields = {
+        "business_problem": "business problem",
+        "target_users": "target users",
+        "desired_capabilities": "desired capabilities",
+        "success_metrics": "measurable success criteria"
+    }
 
     missing = []
 
-    has_business_problem = contains_any(
-        combined_text,
-        [
-            "business problem",
-            "manual workload",
-            "manually handle",
-            "repetitive customer queries",
-            "reduce their manual workload",
-            "reduce the time",
-            "manual work",
-            "problem"
-        ]
-    )
+    for field, label in required_fields.items():
+        value = information.get(field)
 
-    has_target_users = contains_any(
-        combined_text,
-        [
-            "customer support agents",
-            "support agents",
-            "target users",
-            "customer service agents",
-            "users"
-        ]
-    )
-
-    has_capabilities = contains_any(
-        combined_text,
-        [
-            "suggest responses",
-            "response suggestions",
-            "automate",
-            "automate repetitive",
-            "manage follow-ups",
-            "follow-up management",
-            "desired capabilities"
-        ]
-    )
-
-    has_success_measure = (
-        bool(re.search(r"\d+\s*%", combined_text))
-        or contains_any(
-            combined_text,
-            [
-                "success metrics",
-                "success metric",
-                "queries resolved per agent",
-                "performance indicators",
-                "measurable outcome"
-            ]
-        )
-    )
-
-    if not has_business_problem:
-        missing.append("business problem")
-
-    if not has_target_users:
-        missing.append("target users")
-
-    if not has_capabilities:
-        missing.append("desired capabilities")
-
-    if not has_success_measure:
-        missing.append("measurable success criteria")
+        if not value or not str(value).strip():
+            missing.append(label)
 
     return len(missing) == 0, missing
-
 
 # ============================================================
 # NODE 1: CLASSIFICATION
@@ -347,6 +281,7 @@ Return a structured assessment.
     )
 
     # Remove invalid placeholder values.
+    # Accept extracted facts only when grounded in user messages.
     invalid_values = {
         "unknown",
         "not provided",
@@ -356,11 +291,34 @@ Return a structured assessment.
         ""
     }
 
-    valid_new_information = {
-        key: value.strip()
-        for key, value in assessment.collected_information.items()
-        if isinstance(value, str)
-        and value.strip().lower() not in invalid_values
+    user_text_parts = [original_request, user_input]
+
+    user_text_parts.extend(
+        message.get("content", "")
+        for message in history
+        if message.get("role") == "user"
+    )
+
+    user_text = " ".join(user_text_parts).lower()
+
+    valid_new_information = {}
+
+    for key, value in assessment.collected_information.items():
+        if not isinstance(value, str):
+            continue
+
+        cleaned_value = value.strip()
+
+        if cleaned_value.lower() in invalid_values:
+            continue
+
+        # Do not accept invented facts as confirmed requirements.
+        if cleaned_value.lower() in user_text:
+            valid_new_information[key] = cleaned_value
+
+    updated_information = {
+        **collected,
+        **valid_new_information
     }
 
     # Preserve old information and merge new facts.
